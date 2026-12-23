@@ -86114,15 +86114,15 @@ function fitCurtains(g,boxes){
  for(const panel of panels)boxes.push(panel.box.expandByScalar(9))
 }
 const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-let breezy=!reduced.matches,flowTime=0,nextRipple=0,clothInView=false;
+let breezy=!reduced.matches,flowTime=0,nextRipple=0,breezeVisible=false;
 const airTime={value:breezy?0:-1};
-const clothFrustum=new T.Frustum(),clothProjection=new T.Matrix4();
-function curtainsInView(camera){
- clothFrustum.setFromProjectionMatrix(clothProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
- return scene.userData.drapes.some(box=>box.distanceToPoint(camera.position)<830&&clothFrustum.intersectsBox(box))
+const windFrustum=new T.Frustum(),windProjection=new T.Matrix4();
+function breezeInView(camera){
+ windFrustum.setFromProjectionMatrix(windProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
+ return scene.userData.windBounds.some(box=>box.distanceToPoint(camera.position)<830&&windFrustum.intersectsBox(box))
 }
-function animateCurtains(t,dt){
- if(!breezy||layerMode.value!==0||!clothInView||document.hidden)return false;
+function animateBreeze(t,dt){
+ if(!breezy||layerMode.value!==0||!breezeVisible||document.hidden)return false;
  flowTime+=dt;
  if(!dirty&&t<nextRipple)return false;
  airTime.value=flowTime;
@@ -86131,11 +86131,12 @@ function animateCurtains(t,dt){
  nextRipple=t+interval-(t>=nextRipple?(t-nextRipple)%interval:0);
  return true
 }
-function curtainControl(menu){
+function breezeControl(menu){
  const button=document.createElement('button');
- button.id='curtains';
+ button.id='breeze';
+ button.title='Curtains and balcony plants';
  function update(){
-  button.textContent=breezy?'Pause curtains':'Animate curtains';
+  button.textContent=breezy?'Pause breeze':'Animate breeze';
   if(breezy)airTime.value=flowTime;
   dirty=true
  }
@@ -86143,10 +86144,21 @@ function curtainControl(menu){
  reduced.addEventListener('change',()=>{breezy=!reduced.matches;update()});
  menu.append(button);update()
 }
-const curtainVertex=`
+// Each pot follows the pressure at its nearest curtain. Return along, inward and ripple.
+const windField=`
+uniform float airTime;
+vec3 wind(float along,vec2 inward,float drop,float u,float t){
+ float seed=along*.0184+dot(inward,vec2(1.7,-.9));
+ float phase=seed-.88*drop+.54*u;
+ float gust=.84+.16*sin(.54*t+seed*.76);
+ float swell=3.67+2.25*sin(1.19*t+phase)+1.08*sin(1.91*t+phase*1.72-.93*drop);
+ float ripple=sin(2.84*t+seed*3.1-3.85*drop+u*2.7);
+ float swing=2.68*sin(1.23*t+phase+.74)+.79*sin(2.07*t+seed-1.6*drop+.82*u)+.37*ripple;
+ return vec3(gust*swing,gust*(swell+.44*ripple),ripple);
+}`;
+const curtainVertex=windField+`
 attribute vec4 rail;
 attribute vec2 inward;
-uniform float airTime;
 varying vec3 wp,wn;
 varying vec2 vtex,linen;
 // Keep the fabric clear of the two bedside tables, console and A3 lantern.
@@ -86171,13 +86183,10 @@ vec3 wave(vec3 p,vec3 across,vec3 into){
  float hang=drop*smoothstep(0.,.20,drop);
  float amount=clearance(p)*hang*(rail.w/255.);
  // A slow pressure change travels through the pleats. The hem lags the belly.
- float t=airTime,seed=rail.x*.0184+dot(inward,vec2(1.7,-.9));
- float phase=seed-.88*drop+.54*u;
- float gust=.84+.16*sin(.54*t+seed*.76);
- float swell=3.67+2.25*sin(1.19*t+phase)+1.08*sin(1.91*t+phase*1.72-.93*drop);
- float ripple=sin(2.84*t+seed*3.1-3.85*drop+u*2.7);
- float bow=amount*gust*(.49+.51*freeEdge)*(swell+.44*ripple)*(.97+.23*sin(3.14159*drop));
- float swing=amount*gust*(.04+.96*freeEdge)*(2.68*sin(1.23*t+phase+.74)+.79*sin(2.07*t+seed-1.6*drop+.82*u)+.37*ripple);
+ vec3 air=wind(rail.x,inward,drop,u,airTime);
+ float ripple=air.z;
+ float bow=amount*(.49+.51*freeEdge)*air.y*(.97+.23*sin(3.14159*drop));
+ float swing=amount*(.04+.96*freeEdge)*air.x;
  // Let the hem rise as the panel swings rather than stretching into the floor.
  float lift=(bow*bow+swing*swing)/max(10.,1.65*drop*rail.w)+.11*amount*(1.+ripple);
  return into*bow+across*swing+vec3(0.,0.,lift);
@@ -86194,6 +86203,76 @@ void main(){
   vec3 b=up+(wave(position+.25*up,across,into)-displacement)*4.;
   float orientation=dot(cross(across,into),up);
   wn=orientation*(dot(normal,across)*cross(into,b)+dot(normal,into)*cross(b,a)+normal.z*cross(a,into));
+ }
+ gl_Position=projectionMatrix*viewMatrix*vec4(wp,1.);
+}`;
+
+// The floor export batches two pots' stems together, separately from both crowns.
+function collectPlant(g,m,balconies,pots){
+ const stem=m.type==='wood'&&m.map===78;
+ if(!stem&&m.type!=='foliage')return false;
+ g.computeBoundingBox();
+ const {min,max}=g.boundingBox;
+ const deck=balconies.find(({bounds:[a,b,c,d]})=>min.x>=a&&max.x<=c&&min.y>=b&&max.y<=d);
+ if(!deck)return false;
+ if(!pots.has(deck))pots.set(deck,{crowns:[],parts:[]});
+ const group=pots.get(deck);
+ group.parts.push(g);
+ if(!stem)group.crowns.push(g.boundingBox);
+ return true
+}
+function fitPlants(pots,drapes){
+ const rails=drapes.map(b=>b.getCenter(new T.Vector3())),boxes=[];
+ for(const [deck,{crowns,parts}] of pots){
+  const [a,b,c,d]=deck.bounds,sideways=d-b>c-a;
+  const along=sideways?'y':'x';
+  const roots=crowns.map(box=>{
+   const center=box.getCenter(new T.Vector3());
+   const near=rails.reduce((best,p)=>p.distanceToSquared(center)<best.distanceToSquared(center)?p:best);
+   const anchor=box.min.z+.35;
+   return {center,root:[center.x,center.y,anchor,box.max.z-anchor],
+     wind:[sideways?1:0,sideways?0:-1,near[along],(center[along]-near[along])*.0016]}
+  });
+  for(const g of parts){
+   const pos=g.attributes.position,root=new Float32Array(4*pos.count),wind=new Float32Array(4*pos.count);
+   for(let i=0;i<pos.count;i++){
+    const dist=p=>(pos.getX(i)-p.center.x)**2+(pos.getY(i)-p.center.y)**2;
+    const plant=roots.reduce((best,p)=>dist(p)<dist(best)?p:best);
+    root.set(plant.root,4*i);wind.set(plant.wind,4*i)
+   }
+   g.setAttribute('plantRoot',new T.BufferAttribute(root,4));
+   g.setAttribute('draft',new T.BufferAttribute(wind,4));
+   g.boundingSphere.radius+=1.6;
+   boxes.push(g.boundingBox.clone().expandByScalar(1.6))
+  }
+ }
+ return boxes
+}
+const plantVertex=windField+`
+attribute vec4 plantRoot,draft;
+varying vec3 wp,wn;
+varying vec2 vtex;
+vec3 bend(vec3 p){
+ vec3 q=p-plantRoot.xyz;
+ float height=clamp(q.z/plantRoot.w,0.,1.);
+ float flex=height*smoothstep(0.,.70,height)*min(1.,plantRoot.w/35.);
+ vec2 across=vec2(abs(draft.y),draft.x);
+ vec3 air=wind(draft.z,draft.xy,.68,.52,airTime+.18+draft.w-.13*height);
+ float leaf=sin(3.43*airTime+dot(q.xy,vec2(.121,-.146))+draft.z*.013-.7*height);
+ vec2 sweep=across*(.217*air.x+.082*leaf)+draft.xy*(.157*(air.y-2.85));
+ // Rotate tips down on the leeward side and up on the windward side.
+ return flex*vec3(sweep,.095*leaf-.61*dot(sweep,q.xy)/plantRoot.w);
+}
+void main(){
+ wp=position;wn=normal;vtex=uv;
+ if(airTime>=0.&&position.z>plantRoot.z){
+  vec3 offset=bend(position);
+  wp+=offset;
+  vec3 a=vec3(1.,0.,0.),b=vec3(0.,1.,0.),c=vec3(0.,0.,1.);
+  a+=(bend(position+.25*a)-offset)*4.;
+  b+=(bend(position+.25*b)-offset)*4.;
+  c+=(bend(position+.25*c)-offset)*4.;
+  wn=normal.x*cross(b,c)+normal.y*cross(c,a)+normal.z*cross(a,b);
  }
  gl_Position=projectionMatrix*viewMatrix*vec4(wp,1.);
 }`;
@@ -86364,6 +86443,9 @@ void main(){
  #ifdef LINEN
  local=linen;
  #endif
+ #ifdef BALCONY
+ local=vtex*22.;
+ #endif
  vec4 micro=texture2D(fibers,local*surface.xy)-.5;
  vec4 meso=texture2D(fibers,local*surface.xy*.26)-.5;
  float tooth=(micro.a+.27*meso.z)*surface.z;
@@ -86518,7 +86600,7 @@ function makeScene(src,buf,fields){
  let at=0;
  function read(A,n){let v=new A(buf,at,n);at=(at+v.byteLength+3)&~3;return v}
  const set=new T.Scene(),mats=new Map(),au={value:null},lu={value:null};
- set.userData.drapes=[];
+ const drapes=[],pots=new Map();
  const dayFields={};
  if(fields){
    const [day,lamps,contact,radiance]=fields;
@@ -86547,8 +86629,9 @@ function makeScene(src,buf,fields){
    t.magFilter=t.minFilter=T.LinearFilter;t.needsUpdate=true;dayFields.contacts={value:t};
  }
  const shadow={value:null};
- const material=id=>{
-  if(mats.has(id))return mats.get(id);
+ const material=(id,plant=false)=>{
+  const key=plant?'pot-'+id:id;
+  if(mats.has(key))return mats.get(key);
   const a=src.mats[id],kind=a.type,op=a.opacity??1;
   const u={mirrorMap,mirrorPass,mirrorPlane,inverseViewSize,volume:au,lightmap:lu,horizon:{value:sky},painting:{value:images[a.map]||sky},albedo:{value:new T.Color(a.color)},glow:{value:new T.Color(a.emissive||'#000000')},
     ...dayFields,hdr:hdrMode,layer:layerMode,shadeAtlas:shadow,floorRug:{value:a.rug?1:kind==='leather'?2:0},
@@ -86559,15 +86642,15 @@ function makeScene(src,buf,fields){
     finish:{value:new T.Vector4(a.roughness??.8,a.metalness??0,op,a.map==null?0:1)},
     style:{value:new T.Vector4(+(kind==='glass'),+['curtain','fabric'].includes(kind),+(kind==='mirror'),a.scale||1)}};
   const cloth=kind==='curtain';
-  if(cloth)u.airTime=airTime;
-  let m=new T.ShaderMaterial({defines:cloth?{LINEN:1}:{},vertexShader:cloth?curtainVertex:vertex,fragmentShader:fragment,uniforms:u,transparent:op<1,depthWrite:op===1,side:T.DoubleSide});
+  if(cloth||plant)u.airTime=airTime;
+  let m=new T.ShaderMaterial({defines:cloth?{LINEN:1}:plant?{BALCONY:1}:{},vertexShader:cloth?curtainVertex:plant?plantVertex:vertex,fragmentShader:fragment,uniforms:u,transparent:op<1,depthWrite:op===1,side:T.DoubleSide});
   // Keep the opaque receiver's roughness in alpha even behind curtains and glass.
   if(op<1){
    m.blending=T.CustomBlending;m.blendSrc=T.SrcAlphaFactor;m.blendDst=T.OneMinusSrcAlphaFactor;
    m.blendSrcAlpha=T.ZeroFactor;m.blendDstAlpha=T.OneFactor;
   }
   if(kind==='art'){m.polygonOffset=true;m.polygonOffsetFactor=-2;m.polygonOffsetUnits=-40}
-  m.forceSinglePass=true;mats.set(id,m);return m
+  m.forceSinglePass=true;mats.set(key,m);return m
  };
  for(const [id,count,nidx,origin,scale,ts] of src.desc){
   const pos=read(Uint16Array,count*3),norm=read(Int8Array,count*3),tc=read(Int16Array,count*2),fi=read(Uint16Array,nidx);
@@ -86581,12 +86664,14 @@ function makeScene(src,buf,fields){
   g.setAttribute('normal',new T.BufferAttribute(norm,3,true));
   g.setAttribute('uv',new T.BufferAttribute(uv,2));
   g.setIndex(new T.BufferAttribute(fi,1));g.computeBoundingSphere();
-  if(src.mats[id].type==='curtain')fitCurtains(g,set.userData.drapes);
-  const mesh=new T.Mesh(g,material(id));
+  if(src.mats[id].type==='curtain')fitCurtains(g,drapes);
+  const plant=collectPlant(g,src.mats[id],src.nav.balconies,pots);
+  const mesh=new T.Mesh(g,material(id,plant));
   mesh.matrixAutoUpdate=false;mesh.name=String(id);
   mesh.userData.mirror=src.mats[id].type==='mirror';
   mesh.userData.solid=!['curtain','glass','light'].includes(src.mats[id].type);set.add(mesh);
  }
+ set.userData.windBounds=drapes.concat(fitPlants(pots,drapes));
  // Close the exposed cut on the A1 kitchen with the original cabinet finishes.
  for(const part of data.panels){
   const g=new T.BufferGeometry();
@@ -86716,7 +86801,7 @@ function reflect(){
  const savedLayer=layerMode.value;
  if(savedLayer===5)layerMode.value=0;
  renderer.setRenderTarget(mirrorTarget);renderer.render(scene,mirrorCamera);
- if(!clothInView)clothInView=curtainsInView(mirrorCamera);
+ if(!breezeVisible)breezeVisible=breezeInView(mirrorCamera);
  layerMode.value=savedLayer;
  renderer.setRenderTarget(null);mirrorPass.value=0;mirrorMap.value=mirrorTarget.texture;
 }
@@ -86734,7 +86819,7 @@ function paint(){
   const s=mesh.geometry.boundingSphere,dist=cam.position.distanceTo(s.center)-s.radius;
   mesh.visible=dist<670||s.radius>85||dist<1280&&s.radius>38
  }
- cam.updateMatrixWorld();clothInView=curtainsInView(cam);
+ cam.updateMatrixWorld();breezeVisible=breezeInView(cam);
  reflectHorizontals();reflect();renderPost();
  locationLabel();drawPlan(true);dirty=false
 }
@@ -87091,7 +87176,7 @@ function frame(t){
  let dt=Math.min(.09,(t-then)/1000);then=t;
  if(scene&&!loading&&$('overlay').hidden){
   move(dt);
-  const ripple=animateCurtains(t,dt);
+  const ripple=animateBreeze(t,dt);
   if(dirty)paint();
   else if(ripple){reflectHorizontals();reflect();renderPost()}
  }
@@ -87109,7 +87194,7 @@ function layers(){
   const b=document.createElement('button');b.textContent=name;b.onclick=()=>choose(i);
   b.setAttribute('aria-pressed',String(!i));menu.append(b);return b
  });
- curtainControl(menu);
+ breezeControl(menu);
  const clean=document.createElement('button');clean.id='clean';clean.textContent='Hide controls';menu.append(clean);
  function open(value){
   if(value){document.exitPointerLock?.();stop()}
